@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config_name="krosswaffle"
+state_root="${XDG_STATE_HOME:-$HOME/.local/state}/caelestia-waffle-bridge"
+state_file="$state_root/current-mode"
+log_file="$state_root/waffle.log"
+wallpaper_state="${XDG_STATE_HOME:-$HOME/.local/state}/wallpaper-switcher/current"
+wallpaper_script="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/wallpaper-switcher/scripts/switch-wallpaper.sh"
+
+mkdir -p "$state_root"
+
+current_mode() {
+    if [[ -r "$state_file" ]]; then
+        read -r saved_mode < "$state_file" || true
+        case "${saved_mode:-}" in
+            caelestia|waffle) printf '%s\n' "$saved_mode"; return ;;
+        esac
+    fi
+    printf '%s\n' "caelestia"
+}
+
+remember_mode() {
+    printf '%s\n' "$1" > "$state_file"
+}
+
+kill_config() {
+    qs -c "$1" kill >/dev/null 2>&1 || true
+}
+
+config_is_running() {
+    command -v pgrep >/dev/null 2>&1 || return 0
+    pgrep -u "$(id -u)" -af "[q]s([[:space:]].*)?-c[[:space:]]+$1([[:space:]]|$)" \
+        >/dev/null 2>&1
+}
+
+start_waffle() {
+    kill_config "$config_name"
+    nohup qs -c "$config_name" -d >> "$log_file" 2>&1 &
+}
+
+start_caelestia() {
+    if command -v caelestia >/dev/null 2>&1; then
+        nohup caelestia shell -d >> "$state_root/caelestia.log" 2>&1 &
+    else
+        nohup qs -c caelestia -d >> "$state_root/caelestia.log" 2>&1 &
+    fi
+}
+
+check_system() {
+    local failures=0
+    printf "%s
+" "===== CAELESTIA WAFFLE BRIDGE CHECK ====="
+    printf "
+"
+
+    for cmd in bash qs hyprctl pgrep caelestia; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            printf "[OK] %s -> %s
+" "$cmd" "$(command -v "$cmd")"
+        else
+            printf "[FAIL] %s
+" "$cmd"
+            failures=$((failures + 1))
+        fi
+    done
+
+    printf "
+%s
+" "===== FILES ====="
+
+    for file in         "$HOME/.config/quickshell/$config_name/shell.qml"         "$HOME/.local/bin/caelestia-waffle-mode"         "$HOME/.config/caelestia/hypr-user.lua"
+    do
+        if [[ -f "$file" ]]; then
+            printf "[OK] %s
+" "$file"
+        else
+            printf "[FAIL] %s
+" "$file"
+            failures=$((failures + 1))
+        fi
+    done
+
+    printf "
+%s
+" "===== SYNTAX ====="
+
+    if bash -n "$HOME/.local/bin/caelestia-waffle-mode"; then
+        printf "%s
+" "[OK] Bridge syntax"
+    else
+        printf "%s
+" "[FAIL] Bridge syntax"
+        failures=$((failures + 1))
+    fi
+
+    printf "
+%s
+" "===== HYPR INTEGRATION ====="
+
+    if grep -q "CAELESTIA WAFFLE BRIDGE" "$HOME/.config/caelestia/hypr-user.lua" 2>/dev/null; then
+        printf "%s
+" "[OK] Bridge integration"
+    else
+        printf "%s
+" "[FAIL] Bridge integration"
+        failures=$((failures + 1))
+    fi
+
+    printf "
+%s
+" "===== STATE ====="
+    printf "mode: %s
+" "$(current_mode)"
+
+    printf "
+%s
+" "===== RESULT ====="
+
+    if (( failures == 0 )); then
+        printf "%s
+" "PASS"
+        return 0
+    fi
+
+    printf "FAIL (%d checks failed)
+" "$failures"
+    return 1
+}
+
+keep_live_wallpaper() {
+    # Switching shells never kills wallpaper-switcher or linux-wallpaperengine.
+    # If the engine was already lost, resume the last selected Workshop item.
+    if command -v linux-wallpaperengine >/dev/null 2>&1 \
+        && ! pgrep -f '[l]inux-wallpaperengine' >/dev/null 2>&1 \
+        && [[ -x "$wallpaper_script" && -r "$wallpaper_state" ]]; then
+        read -r wallpaper_id < "$wallpaper_state" || true
+        if [[ "${wallpaper_id:-}" =~ ^[0-9]+$ ]]; then
+            nohup "$wallpaper_script" "$wallpaper_id" \
+                >> "$state_root/wallpaper-resume.log" 2>&1 &
+        fi
+    fi
+}
+
+bind_super_to_waffle() {
+    command -v hyprctl >/dev/null 2>&1 || return 0
+
+    # Remove Caelestia Super-release launcher binds.
+    hyprctl eval 'hl.unbind("SUPER + SUPER_L")' >/dev/null 2>&1 || true
+hyprctl eval 'hl.unbind("SUPER + SUPER_R")' >/dev/null 2>&1 || true
+
+# Add Waffle Super-release launcher binds.
+hyprctl eval 'hl.bind("SUPER + SUPER_L", hl.dsp.global("quickshell:searchToggleRelease"), { release = true })' >/dev/null 2>&1 || true
+hyprctl eval 'hl.bind("SUPER + SUPER_R", hl.dsp.global("quickshell:searchToggleRelease"), { release = true })' >/dev/null 2>&1 || true
+}
+
+enter_waffle() {
+    remember_mode waffle
+    # These are named QuickShell instances. No broad pkill/killall is used.
+    kill_config caelestia
+    sleep 0.25
+    start_waffle
+    sleep 1
+    if ! config_is_running "$config_name"; then
+        remember_mode caelestia
+        start_caelestia
+        keep_live_wallpaper
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -a "Caelestia Waffle Bridge" \
+                "Waffle failed to start" \
+                "Caelestia was restored. Check $log_file" >/dev/null 2>&1 || true
+        fi
+        printf 'Waffle failed to start; Caelestia was restored. Log: %s\n' "$log_file" >&2
+        return 1
+    fi
+    bind_super_to_waffle
+    keep_live_wallpaper
+    printf '%s\n' "Waffle mode enabled. Ctrl+Super+W returns to Caelestia."
+}
+
+enter_caelestia() {
+    remember_mode caelestia
+    kill_config "$config_name"
+    sleep 0.25
+    # Reload restores Caelestia's own Super binding without replacing any
+    # Hyprland configuration files.
+    if command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null 2>&1 || true
+    fi
+    start_caelestia
+    keep_live_wallpaper
+    printf '%s\n' "Caelestia mode enabled."
+}
+
+open_start() {
+    if [[ "$(current_mode)" == "waffle" ]]; then
+        qs -c "$config_name" ipc call search toggle >/dev/null
+    fi
+}
+
+restore_mode() {
+    # Called asynchronously by hypr-user.lua at login/reload. Caelestia is the
+    # normal session default, so only the alternate state needs intervention.
+    if [[ "$(current_mode)" == "waffle" ]]; then
+        sleep 1
+        enter_waffle >/dev/null
+    fi
+}
+
+case "${1:-status}" in
+    waffle|windows|on)
+        enter_waffle
+        ;;
+    caelestia|off)
+        enter_caelestia
+        ;;
+    toggle)
+        if [[ "$(current_mode)" == "waffle" ]]; then
+            enter_caelestia
+        else
+            enter_waffle
+        fi
+        ;;
+    start-menu|start)
+        open_start
+        ;;
+    restore)
+        restore_mode
+        ;;
+    check)
+        check_system
+        ;;
+    status)
+        current_mode
+        ;;
+    *)
+        printf 'Usage: %s {waffle|caelestia|toggle|start-menu|restore|status}\n' "$0" >&2
+        exit 2
+        ;;
+esac
