@@ -234,7 +234,7 @@ case "${1:-status}" in
         current_mode
         ;;
     *)
-        printf 'Usage: %s {waffle|caelestia|toggle|start-menu|restore|status}\n' "$0" >&2
+        printf 'Usage: %s {waffle|caelestia|toggle|start-menu|restore|check|status}\n' "$0" >&2
         exit 2
         ;;
 esac
